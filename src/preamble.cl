@@ -272,7 +272,7 @@ mod std {
             /// a >= b => a.cmp(b) >= 0
             /// a >  b => a.cmp(b) >  0
             /// ```
-            fn cmp(self: &Self, other: &Self) -> bool = self.cmp(other);
+            fn cmp(self: &Self, other: &Self) -> i32 = self.cmp(other);
 
             /// Returns the larger of `a` and `b`
             pub fn max<T: ops::Cmp>(a: Self, b: Self) -> Self = if a < b b else a;
@@ -388,6 +388,7 @@ mod std {
         trait IntoIter<T> {
             /// Produces an Iterator instance from `self`
             fn into_iter(self: &Self) -> Iterator<T>;
+            fn it(self: &Self) = self.into_iter();
         }
 
         trait Iterator<T> {
