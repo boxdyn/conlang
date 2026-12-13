@@ -415,16 +415,19 @@ impl Environment {
         // TODO: Limit stack depth to 32 bits
         // TODO: Separate "globals" (including module-scoped items) from stack
         let id = self.id_of(name)?;
-        match id {
-            Location::Stack(id) => self.values.get(id as usize).ok_or(Error::NotDefined(name)),
-            Location::Global(id) => self.globals.get(id as usize).ok_or(Error::NotDefined(name)),
-        }
-        .cloned()
-        .or_else(|e| {
-            self.get_module()
-                .ok_or(e)
-                .and_then(|ty| self.get_impl(ty, name))
-        })
+        let (regs, id) = match id {
+            Location::Stack(id) => (&self.values, id),
+            Location::Global(id) => (&self.globals, id),
+        };
+
+        regs.get(id as usize)
+            .ok_or_else(|| Error::NotDefined(name))
+            .cloned()
+            .or_else(|e| {
+                self.get_module()
+                    .ok_or(e)
+                    .and_then(|ty| self.get_impl(ty, name))
+            })
     }
 
     /// Resolves the index associated with a [Symbol]
