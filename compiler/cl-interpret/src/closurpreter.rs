@@ -124,7 +124,7 @@ fn compile_get_mut(expr: &At<Expr>) -> IResult<Option<GetMut>> {
                     let index = index(e)?;
                     let mut refmut = place(e)?;
                     while let ConValue::Ref(place) = refmut {
-                        refmut = place.clone().get_mut(e)?;
+                        refmut = place.as_ref().clone().get_mut(e)?;
                     }
                     match (refmut, index) {
                         (ConValue::Array(arr), ConValue::Int(i @ ..0)) => {
@@ -147,7 +147,7 @@ fn compile_get_mut(expr: &At<Expr>) -> IResult<Option<GetMut>> {
                 Some(Box::new(move |e| {
                     let mut refmut = place(e)?;
                     while let ConValue::Ref(place) = refmut {
-                        refmut = place.clone().get_mut(e)?;
+                        refmut = place.as_ref().clone().get_mut(e)?;
                     }
                     match refmut {
                         ConValue::Tuple(values) => {
@@ -175,7 +175,7 @@ fn compile_get_mut(expr: &At<Expr>) -> IResult<Option<GetMut>> {
                 Some(Box::new(move |e| {
                     let mut refmut = place(e)?;
                     while let ConValue::Ref(place) = refmut {
-                        refmut = place.clone().get_mut(e)?;
+                        refmut = place.as_ref().clone().get_mut(e)?;
                     }
                     match refmut {
                         ConValue::Struct(s) => match s.0.to_ref() {
@@ -194,7 +194,7 @@ fn compile_get_mut(expr: &At<Expr>) -> IResult<Option<GetMut>> {
                     ConValue::Ref(place) => {
                         let mut refmut = place.get_mut(e)?;
                         while let ConValue::Ref(place) = refmut {
-                            refmut = place.clone().get_mut(e)?;
+                            refmut = place.as_ref().clone().get_mut(e)?;
                         }
                         Ok(refmut)
                     }
@@ -223,7 +223,7 @@ fn compile_get(expr: &At<Expr>) -> IResult<Option<Get>> {
                     let index = index(e)?;
                     let mut ptr = place(e)?;
                     while let ConValue::Ref(place) = ptr {
-                        ptr = place.clone().get(e)?;
+                        ptr = place.as_ref().clone().get(e)?;
                     }
                     match (ptr, index) {
                         (ConValue::Array(arr), ConValue::Int(i @ ..0)) => {
@@ -246,7 +246,7 @@ fn compile_get(expr: &At<Expr>) -> IResult<Option<Get>> {
                 Some(Box::new(move |e| {
                     let mut ptr = place(e)?;
                     while let ConValue::Ref(place) = ptr {
-                        ptr = place.clone().get(e)?;
+                        ptr = place.as_ref().clone().get(e)?;
                     }
                     match ptr {
                         ConValue::Tuple(values) => {
@@ -271,7 +271,7 @@ fn compile_get(expr: &At<Expr>) -> IResult<Option<Get>> {
                 Some(Box::new(move |e| {
                     let mut ptr = place(e)?;
                     while let ConValue::Ref(place) = ptr {
-                        ptr = place.clone().get(e)?;
+                        ptr = place.as_ref().clone().get(e)?;
                     }
 
                     match ptr {
