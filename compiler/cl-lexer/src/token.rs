@@ -92,6 +92,7 @@ pub enum TKind {
     If,
     Impl,
     In,
+    Is,
     Let,
     Loop,
     Macro,

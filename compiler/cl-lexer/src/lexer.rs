@@ -270,6 +270,7 @@ impl<'t> Lexer<'t> {
                 "if" => TKind::If,
                 "impl" => TKind::Impl,
                 "in" => TKind::In,
+                "is" => TKind::Is,
                 "let" => TKind::Let,
                 "loop" => TKind::Loop,
                 "macro" => TKind::Macro,
