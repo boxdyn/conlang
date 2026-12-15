@@ -14,6 +14,8 @@ use std::{
     rc::Rc,
 };
 
+type Set<T> = BTreeSet<T>;
+
 pub type CallableFn =
     Box<dyn Fn(Clunktion, &mut Environment, Vec<ConValue>) -> IResult<ConValue> + 'static>;
 
@@ -26,7 +28,7 @@ pub type CallableFn =
 pub struct Clunk {
     pub ast: At<Expr>,
     pub expr: CallableFn,
-    pub captures: BTreeSet<Symbol>,
+    pub captures: Set<Symbol>,
     pub upvars: RefCell<(HashMap<Symbol, Location>, usize, Option<Type>)>,
 }
 
@@ -122,12 +124,12 @@ impl std::fmt::Display for Clunktion {
 /// Finds free variables in an expression
 #[derive(Debug)]
 pub(crate) struct Captor<'u> {
-    free: &'u mut BTreeSet<Symbol>,
-    bound: BTreeSet<Symbol>,
+    free: &'u mut Set<Symbol>,
+    bound: Set<Symbol>,
 }
 impl<'u> Captor<'u> {
-    pub fn new(free: &'u mut BTreeSet<Symbol>) -> Self {
-        Self { free, bound: BTreeSet::new() }
+    pub fn new(free: &'u mut Set<Symbol>) -> Self {
+        Self { free, bound: Set::new() }
     }
     pub fn enter<'v>(&'v mut self) -> Captor<'v> {
         let Self { free: upvars, bound: unfree } = self;
