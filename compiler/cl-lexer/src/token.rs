@@ -79,6 +79,7 @@ pub enum TKind {
 
     As,
     Break,
+    Case,
     Catch,
     Const,
     Continue,
@@ -92,7 +93,6 @@ pub enum TKind {
     If,
     Impl,
     In,
-    Is,
     Let,
     Loop,
     Macro,

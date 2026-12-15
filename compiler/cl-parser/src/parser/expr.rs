@@ -99,8 +99,8 @@ pub enum Ps {
     DoubleRef,  // && Expr
     Make,       // Expr{ Expr,* }
     Match,      // match Expr { (Pat => Expr),* }
+    Case,       // Expr case Pat (sugar for let Pat = Expr)
     Label,      // 'label Expr
-    Is,         // Expr is Pat (sugar for let Pat = Expr)
     ImplicitDo, // An implicit semicolon
     Ellipsis,   // An ellipsis (...)
     End,        // Produces an empty value.
@@ -204,7 +204,7 @@ const fn from_infix(token: &Token, can_do: bool) -> PResult<(Ps, Prec)> {
         TKind::BangEq => (Ps::Op(Op::Neq), Prec::Compare),
         TKind::GtEq => (Ps::Op(Op::Geq), Prec::Compare),
         TKind::Gt => (Ps::Op(Op::Gt), Prec::Compare),
-        TKind::Is => (Ps::Is, Prec::Tuple),
+        TKind::Case => (Ps::Case, Prec::Compare),
         TKind::DotDot => (Ps::Op(Op::RangeEx), Prec::Range),
         TKind::DotDotEq => (Ps::Op(Op::RangeIn), Prec::Range),
         TKind::Amp => (Ps::Op(Op::And), Prec::Binary),
@@ -374,10 +374,10 @@ impl<'t> Parse<'t> for Expr {
                         )))
                     }
                     Ps::Make => break,
-                    // Is is the postfix form of `let`
-                    Ps::Is => Expr::Bind(Box::new(Bind(
+                    // Case is the infix form of `let`
+                    Ps::Case => Expr::Bind(Box::new(Bind(
                         BindOp::Let,
-                        p.consume().parse(PPrec::Fn)?,
+                        p.consume().parse(PPrec::Typed)?,
                         vec![head.at(span)],
                     ))),
                     // As is ImplicitDo (semicolon elision)
