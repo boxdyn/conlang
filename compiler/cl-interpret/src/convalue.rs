@@ -13,7 +13,7 @@ use crate::{
     typeinfo::{Model, Type},
 };
 
-use std::{collections::HashMap, ops::*};
+use std::{collections::HashMap, mem::discriminant, ops::*};
 
 /*
 A Value can be:
@@ -355,7 +355,8 @@ impl ConValue {
             }
             (Self::TypeInfo(a), Self::TypeInfo(b)) => a.cmp(b) as _,
             (a, b)
-                if let ty = a.type_of(env)
+                if discriminant(a) == discriminant(b)
+                    && let ty = a.type_of(env)
                     && let Ok(f) = env.get_impl(ty, env.kw.cmp) =>
             {
                 match f.call(env, vec![a.clone(), b.clone()])? {
