@@ -1,8 +1,9 @@
 //! # Token
 //!
 //! Stores a component of a file as a [Lexeme], [TKind], and [struct@Span]
-#![warn(clippy::all)]
+//!
 //! The Token defines an interface between lexer and parser
+#![warn(clippy::all)]
 
 use cl_structures::span::Span;
 
@@ -22,7 +23,7 @@ impl Token {
 }
 
 /// The (possibly pre-processed) lexical information, in the form of a [String], [u128], or [char]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Lexeme {
     String(String),
     Integer(u128, u32),
@@ -78,6 +79,7 @@ pub enum TKind {
 
     As,
     Break,
+    Case,
     Catch,
     Const,
     Continue,
@@ -101,8 +103,8 @@ pub enum TKind {
     Return,
     Static,
     Struct,
+    Trait,
     True,
-    Try,
     Type,
     Underscore,
     Use,

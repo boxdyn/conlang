@@ -4,7 +4,7 @@
 #[rustfmt::skip]
 fn f(__fmt: &str) -> &str {
     let __out, __expr, __label, __depth = "", "", "", 0;
-    for __c in chars(__fmt) {
+    for __c in __fmt.chars() {
         match __c {
             '{' => {
                 __depth += 1;
@@ -16,10 +16,7 @@ fn f(__fmt: &str) -> &str {
                 __depth -= 1;
                 if __depth <= 0 {
                     __out = fmt(__out, __label, eval(__expr));
-                    __expr = "";
-                    __label = "";
-                    // TODO: pattern-style destructuring
-                    // (__expr, __label) = ("", "");
+                    __expr, __label = "", "";
                     continue
                 }
             }

@@ -2,12 +2,11 @@
 
 use crate::{ParseError, Parser};
 use cl_ast::{
-    fold::{Fold, Foldable},
-    types::{Literal, Path as AstPath, Symbol},
+    fold::{Fold, Foldable, impl_default_fold},
+    types::Literal,
     *,
 };
 use cl_lexer::Lexer;
-use cl_structures::span::Span;
 use std::{
     convert::Infallible,
     path::{Path, PathBuf},
@@ -97,9 +96,11 @@ impl ModuleInliner {
 impl Fold<DefaultTypes> for ModuleInliner {
     type Error = Infallible;
 
+    impl_default_fold!(DefaultTypes, DefaultTypes);
+
     /// Traverses down the module tree, entering ever nested directories
     fn fold_bind(&mut self, bind: Bind<DefaultTypes>) -> Result<Bind<DefaultTypes>, Self::Error> {
-        let Bind(BindOp::Mod, ts, pat, exprs) = bind else {
+        let Bind(BindOp::Mod, pat, exprs) = bind else {
             return bind.children(self);
         };
 
@@ -120,9 +121,9 @@ impl Fold<DefaultTypes> for ModuleInliner {
                     .as_str()
                     .into();
                 let expr = Expr::Op(Op::Block, vec![out.at(span)]).at(span);
-                return Ok(Bind(BindOp::Mod, ts, Pat::Name(sym).at(span), vec![expr]));
+                return Ok(Bind(BindOp::Mod, Pat::Name(sym).at(span), vec![expr]));
             }
-            _ => return Ok(Bind(BindOp::Mod, ts, pat, exprs)),
+            _ => return Ok(Bind(BindOp::Mod, pat, exprs)),
         };
 
         self.path.push(name.0); // cd ./name
@@ -130,33 +131,13 @@ impl Fold<DefaultTypes> for ModuleInliner {
             && let Some(Ok(At(out, span))) = self.inline_file()
         {
             let expr = Expr::Op(Op::Block, vec![out.at(span)]).at(span);
-            Ok(Bind(BindOp::Mod, ts, pat, vec![expr]))
+            Ok(Bind(BindOp::Mod, pat, vec![expr]))
         } else {
-            Bind(BindOp::Mod, ts, pat, exprs).children(self)
+            Bind(BindOp::Mod, pat, exprs).children(self)
         };
 
         self.path.pop(); // cd ..
         out
-    }
-
-    fn fold_annotation(&mut self, span: Span) -> Result<Span, Self::Error> {
-        Ok(span)
-    }
-
-    fn fold_macro_id(&mut self, name: Symbol) -> Result<Symbol, Self::Error> {
-        Ok(name)
-    }
-
-    fn fold_symbol(&mut self, name: Symbol) -> Result<Symbol, Self::Error> {
-        Ok(name)
-    }
-
-    fn fold_path(&mut self, path: AstPath) -> Result<AstPath, Self::Error> {
-        Ok(path)
-    }
-
-    fn fold_literal(&mut self, lit: Literal) -> Result<Literal, Self::Error> {
-        Ok(lit)
     }
 }
 

@@ -7,9 +7,11 @@ pub mod pat;
 pub mod error;
 
 use cl_ast::{types::*, *};
-use cl_lexer::{LexError, LexFailure, Lexer};
+use cl_lexer::{
+    LexError, LexFailure, Lexer,
+    token::{Lexeme, TKind, Token},
+};
 use cl_structures::span::Span;
-use cl_token::{Lexeme, TKind, Token};
 pub use error::{EOF, PResult, PResultExt, ParseError, no_eof};
 
 /// Parse an expression from a [Parser]'s token stream at a given precedence level
@@ -115,6 +117,7 @@ impl<'t> Parser<'t> {
         self.take().map(|tok| tok.lexeme)
     }
 
+    /// Consumes and returns the next [`Token`]
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> PResult<Token> {
         self.peek().no_eof()?;
@@ -184,7 +187,7 @@ impl<'t> Parser<'t> {
     }
 
     /// Parses into an [`Option<P>`] if the next token is `next`
-    pub fn opt_if<P: Parse<'t>>(&mut self, level: P::Prec, next: TKind) -> PResult<Option<P>> {
+    pub fn opt_if<P: Parse<'t>>(&mut self, next: TKind, level: P::Prec) -> PResult<Option<P>> {
         Ok(match self.next_if(next)? {
             Ok(_) => Some(self.parse(level).no_eof()?),
             Err(_) => None,
@@ -201,10 +204,10 @@ impl<'t> Parser<'t> {
         Ok(out)
     }
 
-    /// Ensures the next [Token]'s [TKind] is `next`
-    pub fn expect(&mut self, next: TKind) -> PResult<&mut Self> {
-        self.next_if(next)?
-            .map_err(|tk| ParseError::Expected(next, tk, self.span()))?;
+    /// Ensures the next [Token]'s [TKind] is `next`, consuming it.
+    pub fn expect(&mut self, expected: TKind) -> PResult<&mut Self> {
+        self.next_if(expected)?
+            .map_err(|tk| ParseError::Expected(expected, tk, self.span()))?;
         Ok(self)
     }
 
@@ -229,6 +232,40 @@ impl<'t> Parser<'t> {
             }
         };
         Ok(Token { lexeme, kind, span })
+    }
+
+    /// Peeks the next [`Token`], splitting and returning its [`TKind`]. Returns
+    /// [`ParseError::FromLexer`] on lexer error.
+    pub fn split_peek(&mut self) -> PResult<TKind> {
+        let next_tok = self.peek()?;
+        match next_tok.kind.split() {
+            Ok((first, _)) => Ok(first),
+            Err(first) => Ok(first),
+        }
+    }
+    /// Consumes and returns the next [`Token`] if it matches the `expected` [`TKind`]
+    pub fn split_next_if(&mut self, expected: TKind) -> PResult<Result<Token, TKind>> {
+        match self.split_peek() {
+            Ok(kind) if kind == expected => self.split().map(Ok),
+            Ok(kind) => Ok(Err(kind)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Consumes the next split token without returning it.
+    pub fn split_consume(&mut self) -> &mut Self {
+        if self.next_tok.as_ref().is_some_and(|tok| tok.is_ok()) {
+            let _ = self.split();
+        }
+        self
+    }
+
+    /// Ensures the next [Token]'s [split TKind][TKind::split] is `next`,
+    /// consuming it.
+    pub fn split_expect(&mut self, expected: TKind) -> PResult<&mut Self> {
+        self.split_next_if(expected)?
+            .map_err(|tk| ParseError::Expected(expected, tk, self.span()))?;
+        Ok(self)
     }
 }
 

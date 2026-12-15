@@ -1,7 +1,11 @@
-use crate::inline_modules;
-use cl_ast::{At, Expr};
+use crate::{inline_modules, pretty_error};
+use cl_ast::{
+    At, Expr,
+    desugar::while_else::{ForElseDesugar, LoopLabelDesugar, WhileElseDesugar},
+    fold::Foldable,
+};
 use cl_interpret::{
-    builtin::builtins, convalue::ConValue, env::Environment, error::Error, interpret::Interpret,
+    builtin::builtins, closurpreter::compile, convalue::ConValue, env::Environment, error::Error,
 };
 use cl_lexer::Lexer;
 use cl_parser::Parser;
@@ -10,7 +14,12 @@ use std::{
     io::{Write, stdout},
 };
 
-const PREAMBLE: &str = include_str!("preamble.cl");
+/// The Conlang interpreter preamble
+///
+///  ```rust,ignore
+#[doc = include_str!("preamble.cl")]
+/// ```
+pub const PREAMBLE: &str = include_str!("preamble.cl");
 
 pub fn get_env() -> Environment {
     let mut env = Environment::new();
@@ -20,21 +29,28 @@ pub fn get_env() -> Environment {
             let string = match string.dereference_in(env)? {
                 ConValue::Str(string) => string.to_ref(),
                 ConValue::String(string) => string.as_str(),
-                _ => Err(Error::TypeError("string", string.type_of()))?
+                ConValue::Quote(quote) => return compile(quote)?(env),
+                _ => Err(Error::TypeError("str", string.type_of(env)))?
             };
 
             match Parser::new(Lexer::new("eval".into(), string)).parse::<At<Expr>>(0).map(inline_modules) {
                 Err(e) => Ok(ConValue::String(format!("{e}"))),
-                Ok(v) => v.interpret(env),
+                Ok(code) => compile(&code)?(env),
             }
         }
 
-        /// Puts a single character, flushing stdout
+        /// Puts a single character without flushing stdout
         fn putchar(ConValue::Char(c)) {
+            let _ = stdout().write(c.encode_utf8(&mut [0;4]).as_bytes());
+            Ok(ConValue::Unit)
+        }
+
+        /// Puts a single character, flushing stdout
+        fn putchar_unbuffered(ConValue::Char(c)) {
             let mut stdout = stdout().lock();
             let _ = write!(stdout, "{c}");
             let _ = stdout.flush();
-            Ok(ConValue::Empty)
+            Ok(ConValue::Unit)
         }
 
         /// Gets a line of input from stdin
@@ -42,12 +58,12 @@ pub fn get_env() -> Environment {
             let prompt = match prompt.dereference_in(env)? {
                 ConValue::Str(prompt) => prompt.to_ref(),
                 ConValue::String(prompt) => prompt.as_str(),
-                _ => Err(Error::TypeError("string", prompt.type_of()))?,
+                _ => Err(Error::TypeError("str", prompt.type_of(env)))?,
             };
             match repline::Repline::new("", prompt, "").read() {
                 Ok(line) => Ok(ConValue::String(line)),
                 Err(repline::Error::CtrlD(line)) => Ok(ConValue::String(line)),
-                Err(repline::Error::CtrlC(_)) => Err(Error::Break(ConValue::Empty)),
+                Err(repline::Error::CtrlC(_)) => Err(Error::Break(ConValue::Unit)),
                 Err(e) => Ok(ConValue::String(e.to_string())),
             }
         }
@@ -57,7 +73,7 @@ pub fn get_env() -> Environment {
             let path = match path.dereference_in(env)? {
                 ConValue::Str(path) => path.to_ref(),
                 ConValue::String(path) => path.as_str(),
-                _ => Err(Error::TypeError("string", path.type_of()))?,
+                _ => Err(Error::TypeError("str", path.type_of(env)))?,
             };
             fs::read_to_string(path).map_err(Error::BuiltinError)
         }
@@ -66,19 +82,35 @@ pub fn get_env() -> Environment {
             let path = match path.dereference_in(env)? {
                 ConValue::Str(v) => v.to_ref(),
                 ConValue::String(v) => v.as_str(),
-                v => Err(Error::TypeError("string", v.type_of()))?,
+                v => Err(Error::TypeError("str", v.type_of(env)))?,
             };
             let data = match data.dereference_in(env)? {
                 ConValue::Str(v) => v.to_ref(),
                 ConValue::String(v) => v.as_str(),
-                v => Err(Error::TypeError("string", v.type_of()))?,
+                v => Err(Error::TypeError("str", v.type_of(env)))?,
             };
             fs::write(path, data).map_err(Error::BuiltinError)
         }
     });
 
-    if let Ok(code) = Parser::new(Lexer::new("preamble.cl".into(), PREAMBLE)).parse::<At<Expr>>(0) {
-        code.interpret(&mut env).expect("PREAMBLE should not fail");
-    }
+    match Parser::new(Lexer::new("preamble.cl".into(), PREAMBLE))
+        .parse::<At<Expr>>(0)
+        .map(|v| v.fold_in(&mut LoopLabelDesugar::new()).unwrap())
+        .map(|v| v.fold_in(&mut WhileElseDesugar).unwrap())
+        .map(|v| v.fold_in(&mut ForElseDesugar::new()).unwrap())
+        .as_ref()
+        .map(compile)
+    {
+        Ok(Ok(code)) => match code(&mut env) {
+            Ok(_) => {}
+            Err(Error { kind, span: Some(span) }) => {
+                println!("{}", pretty_error(span, PREAMBLE, kind))
+            }
+            Err(e) => println!("{e}"),
+        },
+        Ok(Err(e)) if let Some(span) = e.span => println!("{}", pretty_error(span, PREAMBLE, e)),
+        Ok(Err(e)) => println!("{e}"),
+        Err(e) => println!("{}", pretty_error(e.span(), PREAMBLE, e)),
+    };
     env
 }

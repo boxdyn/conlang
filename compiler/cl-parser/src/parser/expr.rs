@@ -5,15 +5,18 @@ use cl_ast::{
     types::{Literal, Path},
     *,
 };
-use cl_token::{Lexeme, TKind, Token};
+use cl_lexer::token::{Lexeme, TKind, Token};
 
 /// Organizes the precedence hierarchy for syntactic elements
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+// Safety invariant: Prec variants are C-like and contiguous
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Prec {
     Min,
     /// The Semicolon Operator gets its own precedence level
     Do,
     /// The body of a function, conditional, etc.
+    #[default]
     Body,
     /// An assignment
     Assign,
@@ -55,6 +58,15 @@ impl Prec {
         self as usize * 2
     }
 
+    const fn from_value(value: usize) -> Self {
+        match (value / 2) as u8 {
+            v if v <= Prec::Min as _ => Prec::Min,
+            v if v >= Prec::Max as _ => Prec::Max,
+            // SAFETY: Prec is a C-like enum with contiguous values from Prec::Min to Prec::Max
+            v => unsafe { std::mem::transmute::<u8, Prec>(v) },
+        }
+    }
+
     pub const fn prev(self) -> usize {
         match self {
             Self::Assign => self.value() + 1,
@@ -87,6 +99,7 @@ pub enum Ps {
     DoubleRef,  // && Expr
     Make,       // Expr{ Expr,* }
     Match,      // match Expr { (Pat => Expr),* }
+    Case,       // Expr case Pat (sugar for let Pat = Expr)
     Label,      // 'label Expr
     ImplicitDo, // An implicit semicolon
     Ellipsis,   // An ellipsis (...)
@@ -128,7 +141,8 @@ fn from_prefix(token: &Token) -> PResult<(Ps, Prec)> {
         | TKind::Let
         | TKind::Type
         | TKind::Struct
-        | TKind::Enum => (Ps::Bind, Prec::Max),
+        | TKind::Enum
+        | TKind::Trait => (Ps::Bind, Prec::Body),
 
         TKind::Loop => (Ps::Op(Op::Loop), Prec::Body),
         TKind::If => (Ps::Op(Op::If), Prec::Body),
@@ -164,7 +178,7 @@ fn from_prefix(token: &Token) -> PResult<(Ps, Prec)> {
 
 /// Tries to map the incoming [Token] to an infix [expression operator](Op)
 /// and its [precedence level](Prec)
-const fn from_infix(token: &Token) -> PResult<(Ps, Prec)> {
+const fn from_infix(token: &Token, can_do: bool) -> PResult<(Ps, Prec)> {
     Ok(match token.kind {
         TKind::Semi => (Ps::Op(Op::Do), Prec::Do), // the inspiration
         TKind::In => (Ps::Op(Op::Do), Prec::Do),
@@ -182,7 +196,6 @@ const fn from_infix(token: &Token) -> PResult<(Ps, Prec)> {
         TKind::BarEq => (Ps::Op(Op::OrSet), Prec::Assign),
         TKind::Comma => (Ps::Op(Op::Tuple), Prec::Tuple),
         TKind::LCurly => (Ps::Make, Prec::Make),
-        TKind::XorXor => (Ps::Op(Op::LogXor), Prec::Logical),
         TKind::BarBar => (Ps::Op(Op::LogOr), Prec::LogOr),
         TKind::AmpAmp => (Ps::Op(Op::LogAnd), Prec::LogAnd),
         TKind::Lt => (Ps::Op(Op::Lt), Prec::Compare),
@@ -191,6 +204,7 @@ const fn from_infix(token: &Token) -> PResult<(Ps, Prec)> {
         TKind::BangEq => (Ps::Op(Op::Neq), Prec::Compare),
         TKind::GtEq => (Ps::Op(Op::Geq), Prec::Compare),
         TKind::Gt => (Ps::Op(Op::Gt), Prec::Compare),
+        TKind::Case => (Ps::Case, Prec::Compare),
         TKind::DotDot => (Ps::Op(Op::RangeEx), Prec::Range),
         TKind::DotDotEq => (Ps::Op(Op::RangeIn), Prec::Range),
         TKind::Amp => (Ps::Op(Op::And), Prec::Binary),
@@ -206,12 +220,15 @@ const fn from_infix(token: &Token) -> PResult<(Ps, Prec)> {
 
         TKind::Question => (Ps::Op(Op::Try), Prec::Unary),
         TKind::Dot => (Ps::Op(Op::Dot), Prec::Project),
+        // If we can elide a `;`, `(...)`/`[...]` is ambiguous, so disallow it
+        TKind::LBrack | TKind::LParen if can_do => (Ps::ImplicitDo, Prec::Do),
         TKind::LBrack => (Ps::Op(Op::Index), Prec::Project),
         TKind::LParen => (Ps::Op(Op::Call), Prec::Extend),
 
         TKind::RParen | TKind::RBrack | TKind::RCurly | TKind::Grave => (Ps::End, Prec::Max),
         TKind::As => (Ps::Op(Op::As), Prec::Unary),
-        _ => (Ps::ImplicitDo, Prec::Do),
+        _ if can_do => (Ps::ImplicitDo, Prec::Do),
+        _ => return Err(ParseError::NotInfix(token.kind, token.span)),
     })
 }
 
@@ -244,8 +261,19 @@ impl<'t> Parse<'t> for Expr {
                 }
                 Ps::Lit => Expr::Lit(p.parse(())?),
                 Ps::Use => Expr::Use(p.consume().parse(())?),
-                Ps::Bind => Expr::Bind(p.parse(())?),
-                Ps::For => parse_for(p, ())?,
+                Ps::Bind => Expr::Bind(p.parse(Prec::from_value(level))?),
+                Ps::For => Expr::Bind(Box::new(Bind(
+                    BindOp::For,
+                    p.consume().parse(PPrec::Tuple)?,
+                    vec![
+                        p.expect(TKind::In)?.parse(Prec::Logical.next())?,
+                        p.parse(Prec::Body.next())?,
+                        match p.next_if(TKind::Else).allow_eof()? {
+                            Some(Ok(_)) => p.parse(Prec::Body.next())?,
+                            _ => Expr::Omitted.at(p.span()),
+                        },
+                    ],
+                ))),
                 Ps::Match => Expr::Match(p.parse(())?),
                 Ps::Label => Expr::Label(p.parse(prec.next())?),
                 Ps::Lambda | Ps::Lambda0 => {
@@ -257,12 +285,11 @@ impl<'t> Parse<'t> for Expr {
                         .unwrap_or(At(Pat::Op(PatOp::Tuple, vec![]), span.merge(p.span())));
 
                     let rety = p
-                        .opt_if(PPrec::Fn, TKind::Arrow)?
+                        .opt_if(TKind::Arrow, PPrec::Fn)?
                         .unwrap_or(Pat::Ignore.at(p.span()));
 
                     Expr::Bind(Box::new(Bind(
                         BindOp::Fn,
-                        vec![],
                         Pat::Op(PatOp::Fn, vec![args, rety]).at(span.merge(p.span())),
                         vec![p.parse(prec.next())?],
                     )))
@@ -297,7 +324,11 @@ impl<'t> Parse<'t> for Expr {
                 Ps::Op(op @ (Op::Block | Op::Quote)) => {
                     Expr::Op(op, p.consume().opt(MIN, kind.flip())?.into_iter().collect())
                 }
-                Ps::Op(Op::Array) => parse_array(p)?,
+                Ps::Op(Op::Array) => match p.consume().opt(Prec::Do.value(), TKind::RBrack)? {
+                    Some(At(Expr::Op(Op::Do, ar), _)) => Expr::Op(Op::ArRep, ar),
+                    Some(At(Expr::Op(Op::Tuple, items), _)) => Expr::Op(Op::Array, items),
+                    other => Expr::Op(Op::Array, other.into_iter().collect()),
+                },
                 Ps::Op(Op::Group) => match p.consume().opt(MIN, kind.flip())? {
                     Some(value) => Expr::Op(Op::Group, vec![value]),
                     None => Expr::Op(Op::Tuple, vec![]),
@@ -326,8 +357,9 @@ impl<'t> Parse<'t> for Expr {
             };
 
             // Infix and Postfix
-            while let Ok(Some(tok @ &Token { kind, .. })) = p.peek().allow_eof()
-                && let Ok((op, prec)) = from_infix(tok)
+            while let can_do = p.can_do
+                && let Ok(Some(tok @ &Token { kind, .. })) = p.peek().allow_eof()
+                && let Ok((op, prec)) = from_infix(tok, can_do)
                 && level <= prec.prev()
                 && op != Ps::End
             {
@@ -342,9 +374,14 @@ impl<'t> Parse<'t> for Expr {
                         )))
                     }
                     Ps::Make => break,
+                    // Case is the infix form of `let`
+                    Ps::Case => Expr::Bind(Box::new(Bind(
+                        BindOp::Let,
+                        p.consume().parse(PPrec::Typed)?,
+                        vec![head.at(span)],
+                    ))),
                     // As is ImplicitDo (semicolon elision)
-                    Ps::ImplicitDo if p.can_do => head.and_do(span, p.parse(prec.next())?),
-                    Ps::ImplicitDo => break,
+                    Ps::ImplicitDo => head.and_do(span, p.parse(prec.next())?),
                     // Allow `;` at end of file
                     Ps::Op(Op::Do) => head.and_do(
                         span,
@@ -353,8 +390,6 @@ impl<'t> Parse<'t> for Expr {
                             None => At(Expr::Omitted, p.span()),
                         },
                     ),
-                    // If we can elide a `;`, `(...)`/`[...]` is ambiguous, so disallow it
-                    Ps::Op(Op::Call | Op::Index) if p.can_do => break,
                     Ps::Op(Op::Index) => Expr::Op(
                         Op::Index,
                         p.consume()
@@ -388,25 +423,6 @@ impl<'t> Parse<'t> for Expr {
             Ok(head)
         })
     }
-}
-
-/// Parses an array with 0 or more elements, or an array-repetition
-fn parse_array(p: &mut Parser<'_>) -> PResult<Expr> {
-    if p.consume().peek()?.kind == TKind::RBrack {
-        p.consume();
-        return Ok(Expr::Op(Op::Array, vec![]));
-    }
-
-    let prec = Prec::Tuple;
-    let item = p.parse(prec.value())?;
-    let repeat = p.opt_if(prec.next(), TKind::Semi)?;
-    p.expect(TKind::RBrack)?;
-
-    Ok(match (repeat, item) {
-        (Some(repeat), item) => Expr::Op(Op::ArRep, vec![item, repeat]),
-        (None, At(Expr::Op(Op::Tuple, items), _)) => Expr::Op(Op::Array, items),
-        (None, item) => Expr::Op(Op::Array, vec![item]),
-    })
 }
 
 impl<'t> Parse<'t> for Label {
@@ -454,69 +470,28 @@ impl<'t> Parse<'t> for MatchArm {
 
     fn parse(p: &mut Parser<'t>, _level: Self::Prec) -> PResult<Self>
     where Self: Sized {
-        // <T,*>
-        // let generics = match p.next_if(TKind::Lt)? {
-        //     Ok(_) => p.list(vec![], (), TKind::Comma, TKind::Gt)?,
-        //     Err(_) => vec![],
-        // };
-
-        // Pat
-        let pat = p.parse(PPrec::Min)?;
-        p.expect(TKind::FatArrow)?;
-        let body = p.parse(Prec::Body.value())?;
-
-        Ok(Self(pat, body))
+        Ok(Self(
+            p.parse(PPrec::Min)?,
+            p.expect(TKind::FatArrow)?.parse(Prec::Body.value())?,
+        ))
     }
 }
 
-/// Parses a `for` loop expression
-fn parse_for(p: &mut Parser<'_>, _level: ()) -> PResult<Expr> {
-    // for Pat
-    let pat = p.consume().parse(PPrec::Tuple)?;
-    // in Expr
-    let iter: At<Expr> = p.expect(TKind::In)?.parse(Prec::Logical.next())?;
-    // Expr
-    let pass: At<Expr> = p.parse(Prec::Body.next())?;
-    let pspan = pass.1;
-    // else Expr?
-    let fail = match p.next_if(TKind::Else).allow_eof()? {
-        Some(Ok(_)) => p.parse(Prec::Body.next())?,
-        _ => Expr::Omitted.at(pspan),
-    };
-    /*
-    TODO: desugar for into loop-match:
-    for `pat in `iter `pass else `fail
-    ==>
-    match (`iter).into_iter() {
-        #iter => loop match #iter.next() {
-            None => break `fail,
-            Some(`pat) => `pass,
-        },
-    }
-    */
-
-    Ok(Expr::Bind(Box::new(Bind(
-        BindOp::For,
-        vec![],
-        pat,
-        vec![iter, pass, fail],
-    ))))
-}
-
-/// Returns the [BindOp], [pattern precedence](PPrec), [arrow TKind](TKind), [body precedence](Prec),
-/// and [else precedence](Prec), (if applicable,) which controls the parsing of Bind expressions.
+/// Returns the [BindOp], [pattern precedence](PPrec), [arrow TKind](TKind), [body presence](bool),
+/// and [else presence](bool), which control the parsing of Bind expressions.
 #[rustfmt::skip]
 #[allow(clippy::type_complexity)]
-fn from_bind(p: &mut Parser<'_>) -> PResult<(BindOp, PPrec, Option<TKind>, Option<Prec>, Option<Prec>)> {
+fn from_bind(p: &mut Parser<'_>) -> PResult<(BindOp, PPrec, Option<TKind>, bool, bool)> {
     let bk = match p.peek()?.kind {
-        // Token            Operator        Pat prec      Body Token             Body prec            Else prec
-        TKind::Let =>    (BindOp::Let,    PPrec::Tuple, Some(TKind::Eq),       Some(Prec::Body),   Some(Prec::Body)),
-        TKind::Type =>   (BindOp::Type,   PPrec::Alt,   Some(TKind::Eq),       Some(Prec::Body),   None),
-        TKind::Struct => (BindOp::Struct, PPrec::Tuple, None,                  None,               None),
-        TKind::Enum =>   (BindOp::Enum,   PPrec::Tuple, None,                  None,               None),
-        TKind::Fn =>     (BindOp::Fn,     PPrec::Fn,    None,                  Some(Prec::Body),   None),
-        TKind::Mod =>    (BindOp::Mod,    PPrec::Max,   None,                  Some(Prec::Body),   None),
-        TKind::Impl =>   (BindOp::Impl,   PPrec::Fn,    None,                  Some(Prec::Body),   None),
+        // Token            Operator        Pat prec      Body Token          Has Body    Has Else
+        TKind::Let =>    (BindOp::Let,    PPrec::Tuple, Some(TKind::Eq),    true,       true),
+        TKind::Type =>   (BindOp::Type,   PPrec::Alt,   Some(TKind::Eq),    true,       false),
+        TKind::Struct => (BindOp::Struct, PPrec::Tuple, None,               false,      false),
+        TKind::Enum =>   (BindOp::Enum,   PPrec::Tuple, None,               false,      false),
+        TKind::Trait =>  (BindOp::Trait,  PPrec::Fn,    None,               true,       false),
+        TKind::Fn =>     (BindOp::Fn,     PPrec::Fn,    None,               true,       false),
+        TKind::Mod =>    (BindOp::Mod,    PPrec::Max,   None,               true,       false),
+        TKind::Impl =>   (BindOp::Impl,   PPrec::Fn,    None,               true,       false),
         other => return Err(ParseError::NotBind(other, p.span()))
     };
 
@@ -525,29 +500,30 @@ fn from_bind(p: &mut Parser<'_>) -> PResult<(BindOp, PPrec, Option<TKind>, Optio
 }
 
 impl<'t> Parse<'t> for Bind {
-    type Prec = ();
+    type Prec = Prec;
 
-    fn parse(p: &mut Parser<'t>, _level: Self::Prec) -> PResult<Self> {
-        // let
-        let (bind, patp, equals, bodyp, failp) = from_bind(p)?;
-
-        // <T,*>
-        let generics = match p.next_if(TKind::Lt)? {
-            Ok(_) => p.list(vec![], (), TKind::Comma, TKind::Gt)?,
-            Err(_) => vec![],
+    fn parse(p: &mut Parser<'t>, level: Self::Prec) -> PResult<Self> {
+        // HACK: parsing Bind expressions from Logical to Compare results in Prec::Compare
+        // due to ambiguity in `if let _ = Compare && Compare`
+        let level = match level {
+            _ if (Prec::Logical..=Prec::Compare).contains(&level) => Prec::Compare,
+            _ => Prec::Body,
         };
+
+        // let
+        let (bind, patp, equals, has_body, has_else) = from_bind(p)?;
 
         // Pat
         let pat = p.parse(patp)?;
 
-        let Some(bodyp) = bodyp else {
-            return Ok(Self(bind, generics, pat, vec![]));
+        let (true, bodyp) = (has_body, level) else {
+            return Ok(Self(bind, pat, vec![]));
         };
 
-        // `=>` for match, `=` for `let`, `type`
+        // require `=` for `let`, `type`
         if let Some(equals) = equals {
             if p.next_if(equals).allow_eof()?.is_none_or(|v| v.is_err()) {
-                return Ok(Self(bind, generics, pat, vec![]));
+                return Ok(Self(bind, pat, vec![]));
             }
         } else {
             // Allow prefix `=`? for the rest of them
@@ -557,8 +533,8 @@ impl<'t> Parse<'t> for Bind {
         // `=` Expr
         let body = p.parse(bodyp.value())?;
 
-        let Some(failp) = failp else {
-            return Ok(Self(bind, generics, pat, vec![body]));
+        let (true, failp) = (has_else, level) else {
+            return Ok(Self(bind, pat, vec![body]));
         };
 
         // `else` Expr
@@ -566,12 +542,12 @@ impl<'t> Parse<'t> for Bind {
             .allow_eof()?
             .is_none_or(|v| v.is_err())
         {
-            return Ok(Self(bind, generics, pat, vec![body]));
+            return Ok(Self(bind, pat, vec![body]));
         }
 
         let fail = p.parse(failp.value())?;
 
-        Ok(Self(bind, generics, pat, vec![body, fail]))
+        Ok(Self(bind, pat, vec![body, fail]))
     }
 }
 
@@ -587,7 +563,7 @@ impl<'t> Parse<'t> for MakeArm {
                 .str()
                 .expect("Identifier should have String")
                 .into(),
-            p.opt_if(Prec::Tuple.next(), TKind::Colon)?,
+            p.opt_if(TKind::Colon, Prec::Tuple.next())?,
         ))
     }
 }

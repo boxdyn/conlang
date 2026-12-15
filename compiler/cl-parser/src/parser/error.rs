@@ -1,7 +1,6 @@
 use super::pat::Prec as PatPrec;
-use cl_lexer::LexError;
+use cl_lexer::{LexError, TKind};
 use cl_structures::span::Span;
-use cl_token::TKind;
 use std::{error::Error, fmt::Display};
 
 /// All the ways a [Parser](crate::parser::Parser) can fail
@@ -31,6 +30,25 @@ pub enum ParseError {
     NotInfix(TKind, Span),
     /// Tried to parse a postfix expression, but got [`TKind`] instead, at [`struct@Span`]
     NotPostfix(TKind, Span),
+}
+
+impl ParseError {
+    pub fn span(&self) -> Span {
+        match self {
+            ParseError::EOF(span)
+            | ParseError::UnexpectedEOF(span)
+            | ParseError::ExpectedEOF(_, span)
+            | ParseError::FromLexer(LexError { pos: span, res: _ })
+            | ParseError::Expected(_, _, span)
+            | ParseError::NotLiteral(_, span)
+            | ParseError::NotUse(_, span)
+            | ParseError::NotPattern(_, _, span)
+            | ParseError::NotBind(_, span)
+            | ParseError::NotPrefix(_, span)
+            | ParseError::NotInfix(_, span)
+            | ParseError::NotPostfix(_, span) => *span,
+        }
+    }
 }
 
 pub use ParseError::EOF;

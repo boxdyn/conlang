@@ -3,7 +3,7 @@
 use cl_ast::{Pat, types::Symbol};
 use cl_structures::span::Span;
 
-use crate::typeinfo::Type;
+use crate::{env::Location, typeinfo::Type};
 
 use super::convalue::ConValue;
 
@@ -12,7 +12,7 @@ pub type IResult<T> = Result<T, Error>;
 #[derive(Clone, Debug)]
 pub struct Error {
     pub kind: ErrorKind,
-    pub(super) span: Option<Span>,
+    pub span: Option<Span>,
 }
 
 impl Error {
@@ -27,28 +27,31 @@ impl Error {
         &self.kind
     }
 
-    pub fn catch_a_break(self, label: &'static str, or_unlabeled: bool) -> IResult<ConValue> {
+    /// Catches a `break` error.
+    ///
+    /// If the `break` broke with a label that isn't our label, it is propagated.
+    pub fn catch_a_break(self, label: &'static str) -> IResult<ConValue> {
         match self.kind {
             ErrorKind::Break(Some(broke_with), value) if broke_with == label => Ok(value),
-            ErrorKind::Break(None, value) if or_unlabeled => Ok(value),
+            ErrorKind::Break(None, value) => Ok(value),
             _ => Err(self),
         }
     }
 
     /// Propagate a Return value
-    pub fn Return(value: ConValue) -> Self {
+    pub const fn Return(value: ConValue) -> Self {
         Self { kind: ErrorKind::Return(value), span: None }
     }
     /// Propagate a Break value
-    pub fn Break(value: ConValue) -> Self {
+    pub const fn Break(value: ConValue) -> Self {
         Self { kind: ErrorKind::Break(None, value), span: None }
     }
     /// Propagate a Break value
-    pub fn BreakLabel(label: &'static str, value: ConValue) -> Self {
+    pub const fn BreakLabel(label: &'static str, value: ConValue) -> Self {
         Self { kind: ErrorKind::Break(Some(label), value), span: None }
     }
     /// Break propagated across function bounds
-    pub fn BadBreak(value: ConValue) -> Self {
+    pub const fn BadBreak(value: ConValue) -> Self {
         Self { kind: ErrorKind::BadBreak(value), span: None }
     }
     /// Continue to the next iteration of a loop
@@ -56,11 +59,11 @@ impl Error {
         Self { kind: ErrorKind::Continue, span: None }
     }
     /// Indexed out of bounds in the stack
-    pub fn StackOob(place: usize) -> Self {
-        Self { kind: ErrorKind::StackOob(place), span: None }
+    pub const fn LocationOob(place: Location) -> Self {
+        Self { kind: ErrorKind::LocationOob(place), span: None }
     }
     /// Exited the last scope
-    pub fn ScopeExit() -> Self {
+    pub const fn ScopeExit() -> Self {
         Self { kind: ErrorKind::ScopeExit, span: None }
     }
     /// Type incompatibility
@@ -68,48 +71,44 @@ impl Error {
     pub fn TypeError(want: impl ToString, got: Type) -> Self {
         Self { kind: ErrorKind::TypeError(want.to_string(), got), span: None }
     }
-    /// In clause of For loop didn't yield a Range
-    pub fn NotIterable() -> Self {
-        Self { kind: ErrorKind::NotIterable, span: None }
-    }
     /// A value could not be indexed
-    pub fn NotIndexable() -> Self {
+    pub const fn NotIndexable() -> Self {
         Self { kind: ErrorKind::NotIndexable, span: None }
     }
     /// An array index went out of bounds
-    pub fn OobIndex(index: usize, length: usize) -> Self {
+    pub const fn OobIndex(index: usize, length: usize) -> Self {
         Self { kind: ErrorKind::OobIndex(index, length), span: None }
     }
     /// An expression in place position is not a place-expression
-    pub fn NotPlace() -> Self {
+    pub const fn NotPlace() -> Self {
         Self { kind: ErrorKind::NotPlace, span: None }
     }
     /// A name was not defined in scope before being used
-    pub fn NotDefined(name: Symbol) -> Self {
+    pub const fn NotDefined(name: Symbol) -> Self {
         Self { kind: ErrorKind::NotDefined(name), span: None }
     }
     /// A name was defined but not initialized
-    pub fn NotInitialized(name: Symbol) -> Self {
+    pub const fn NotInitialized(name: Symbol) -> Self {
         Self { kind: ErrorKind::NotInitialized(name), span: None }
     }
     /// A value was called, but is not callable
-    pub fn NotCallable(value: ConValue) -> Self {
+    pub const fn NotCallable(value: ConValue) -> Self {
         Self { kind: ErrorKind::NotCallable(value), span: None }
     }
     /// A function was called with the wrong number of arguments
-    pub fn ArgNumber(want: usize, got: usize) -> Self {
+    pub const fn ArgNumber(want: usize, got: usize) -> Self {
         Self { kind: ErrorKind::ArgNumber { want, got }, span: None }
     }
     /// A pattern failed to match
-    pub fn PatFailed(pat: Box<Pat>) -> Self {
+    pub const fn PatFailed(pat: Box<Pat>) -> Self {
         Self { kind: ErrorKind::PatFailed(pat), span: None }
     }
     /// Fell through a non-exhaustive match
-    pub fn MatchNonexhaustive(value: ConValue) -> Self {
+    pub const fn MatchNonexhaustive(value: ConValue) -> Self {
         Self { kind: ErrorKind::MatchNonexhaustive(value), span: None }
     }
     /// Explicit panic
-    pub fn Panic(msg: String) -> Self {
+    pub const fn Panic(msg: String) -> Self {
         Self { kind: ErrorKind::Panic(msg, 0), span: None }
     }
     /// Error produced by a Builtin
@@ -141,14 +140,12 @@ pub enum ErrorKind {
     /// Continue to the next iteration of a loop
     Continue,
     /// Overflowed the stack
-    StackOob(usize),
+    LocationOob(Location),
     /// Exited the last scope
     ScopeExit,
     /// Type incompatibility
     // TODO: store the type information in this error
     TypeError(String, Type),
-    /// In clause of For loop didn't yield a Range
-    NotIterable,
     /// A value could not be indexed
     NotIndexable,
     /// An array index went out of bounds
@@ -182,14 +179,13 @@ impl std::fmt::Display for ErrorKind {
             ErrorKind::Break(None, value) => write!(f, "break {value}"),
             ErrorKind::BadBreak(value) => write!(f, "rogue break: {value}"),
             ErrorKind::Continue => "continue".fmt(f),
-            ErrorKind::StackOob(id) => {
-                write!(f, "Out of bounds access of stack entry <{id}>.")
+            ErrorKind::LocationOob(id) => {
+                write!(f, "Out of bounds access of {id:?}.")
             }
             ErrorKind::ScopeExit => "Exited the last scope. This is a logic bug.".fmt(f),
             ErrorKind::TypeError(want, got) => {
                 write!(f, "Incompatible types: wanted {want}, got {got}")
             }
-            ErrorKind::NotIterable => "`in` clause of `for` loop did not yield an iterable".fmt(f),
             ErrorKind::NotIndexable => {
                 write!(f, "expression cannot be indexed")
             }

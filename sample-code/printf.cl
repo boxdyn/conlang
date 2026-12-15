@@ -12,27 +12,30 @@ fn radix_by_chars(stream: &fn(char), n: i128, radix: i64) {
 
     if radix < 2 panic("Invalid base: ", radix);
     match n {
-        0 => stream("0");
-        ..0 => (stream("-"); recurse(stream, -n, radix));
+        0 => stream('0');
+        ..0 => (stream('-'); recurse(stream, -n, radix));
         _ => recurse(stream, n, radix);
     }
+}
+
+fn format_bool(stream: &fn(char), arg: bool) = {
+    for c in (if arg "true" else "false").chars() stream(c);
 }
 
 /// Base formatting functionality: outputs a formatted char sequence,
 /// one at a time, to the `stream`.
 fn vformat(stream: &fn(char), format: str, args: (..)) {
-    let buf = format.chars();
-    fn take() = if (let [chr, ..rest] = buf) Some(buf = rest; chr) else None;
     fn arg() {
-        let (arg, ..rest) = args else panic("Not enough args for ", format);
+        let arg, ..rest = args else panic("Not enough args for ", format);
         args = rest;
         arg
     }
-    loop match take() {
-        Some('%') => match take() {
+    let buf = format.chars();
+    loop match buf.next() {
+        Some('%') => match buf.next() {
             Some('%') => stream('%');
             // TODO: float formatting
-            Some('s') => for c in (arg() as str) stream(c);
+            Some('s') => for c in (arg() as str).chars() stream(c);
             Some('c') => stream(arg() as char);
             Some('i') => radix_by_chars(stream, arg() as i64, 10);
             Some('u') => radix_by_chars(stream, arg() as u64, 10);
@@ -41,7 +44,9 @@ fn vformat(stream: &fn(char), format: str, args: (..)) {
             Some('d') => radix_by_chars(stream, arg() as u128, 10);
             Some('x') => radix_by_chars(stream, arg() as u128, 16);
             Some('~') => radix_by_chars(stream, arg() as u128, 36);
-            specifier, args => panic("Can't format ", args, " with ", specifier);
+            Some('B') => format_bool(stream, arg() as bool);
+            Some('D') => arg().display(stream);
+            specifier => panic("Can't format ", args, " with ", specifier);
         };
         Some(c) => stream(c);
         _ => break;

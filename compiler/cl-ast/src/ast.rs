@@ -39,10 +39,10 @@ pub trait AstTypes: Clone + std::fmt::Debug + PartialEq + Eq + Hash {
 pub struct At<T: AstNode, A: AstTypes = DefaultTypes>(pub T, pub A::Annotation);
 
 impl<T: AstNode, A: AstTypes> At<T, A> {
-    pub fn value(&self) -> &T {
+    pub const fn value(&self) -> &T {
         &self.0
     }
-    pub fn a(&self) -> &A::Annotation {
+    pub const fn a(&self) -> &A::Annotation {
         &self.1
     }
     pub fn map<U: AstNode>(self, f: impl FnOnce(T) -> U) -> At<U, A> {
@@ -215,8 +215,6 @@ pub enum Op {
 
     /// `Expr && Expr`
     LogAnd,
-    /// `Expr ^^ Expr`
-    LogXor,
     /// `Expr || Expr`
     LogOr,
 
@@ -242,6 +240,22 @@ pub enum Op {
     XorSet,
     /// `Expr |= Expr`
     OrSet,
+}
+
+impl<A: AstTypes> At<Expr<A>, A> {
+    pub const fn inner(&self) -> &Self {
+        let Expr::Op(op, exprs) = &self.0 else {
+            return self;
+        };
+        match (op, exprs.as_slice()) {
+            (Op::Group, [body]) => body.inner(),
+            (Op::MetaInner, [_, body]) => body.inner(),
+            (Op::MetaOuter, [_, body]) => body.inner(),
+            (Op::Pub, [body]) => body.inner(),
+            (Op::Identity, [body]) => body.inner(),
+            _ => self,
+        }
+    }
 }
 
 impl<A: AstTypes> Expr<A> {
@@ -282,10 +296,16 @@ impl<A: AstTypes> Expr<A> {
 
     /// Returns whether `self` is a "place projection" expression (identifier, index, dot, or deref)
     pub const fn is_place(&self) -> bool {
-        matches!(
-            self,
-            Self::Id(_) | Self::Op(Op::Index | Op::Dot | Op::Deref, _)
-        )
+        match self {
+            Self::Op(Op::Group | Op::MetaInner | Op::MetaOuter | Op::Pub, es)
+                if let [e] = es.as_slice() =>
+            {
+                e.value().is_place()
+            }
+            Self::Op(Op::Dot, es) if let [_, At(Self::Op(Op::Call, _), _)] = es.as_slice() => false,
+            Self::Id(_) | Self::Op(Op::Index | Op::Dot | Op::Deref, _) => true,
+            _ => false,
+        }
     }
 
     /// Returns whether `self` is NOT a "place projection" expression
@@ -328,12 +348,7 @@ pub struct Label<A: AstTypes = DefaultTypes>(pub A::Symbol, pub At<Expr<A>, A>);
 /// for    Pat in Expr Expr (else Expr)?
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Bind<A: AstTypes = DefaultTypes>(
-    pub BindOp,
-    pub Vec<A::Path>,
-    pub At<Pat<A>, A>,
-    pub Vec<At<Expr<A>, A>>,
-);
+pub struct Bind<A: AstTypes = DefaultTypes>(pub BindOp, pub At<Pat<A>, A>, pub Vec<At<Expr<A>, A>>);
 
 /// The binding operation used by a [Bind].
 ///
@@ -350,6 +365,8 @@ pub enum BindOp {
     Mod,
     /// An `impl Pat Expr` binding
     Impl,
+    /// A trait definition
+    Trait,
     /// A struct definition
     Struct,
     /// An enum definition
@@ -406,13 +423,17 @@ pub enum PatOp {
     Slice,
     /// Matches a constant-size slice with repeating elements
     ArRep,
-    /// Matches a type annotation or struct member
+    /// Types an `impl Trait for Type` block
+    TraitFor,
+    /// Matches a struct member or types a value: `x: T`
     Typed,
-    /// Matches a prefix-type-annotated structure
+    /// Types a prefix-annotated structure `T(..)`, `R{..}`
     TypePrefixed,
-    /// Matches a generic specialization annotation
-    Generic,
-    /// Changes the binding mode to "function-body"
+    /// Types a prefix generic annotation `<T>U`
+    PrefixGeneric,
+    /// Types a postfix generic annotation `T<U>`
+    PostfixGeneric,
+    /// Types a function signature
     Fn,
     /// Matches a guard pattern (`Pat if Expr`)
     Guard,
@@ -432,6 +453,39 @@ impl<A: AstTypes> Pat<A> {
             _ => Self::Op(PatOp::Tuple, vec![self.at(annotation)]),
         }
     }
+
+    /// Gets the closest non-[PostfixGeneric], [PrefixGeneric], or [TypePrefixed] [Pat]
+    ///
+    /// [TypePrefixed]: PatOp::TypePrefixed
+    /// [PrefixGeneric]: PatOp::PrefixGeneric
+    /// [PostfixGeneric]: PatOp::PostfixGeneric
+    pub fn inner(&self) -> &Self {
+        match self {
+            Pat::Op(PatOp::PostfixGeneric | PatOp::PrefixGeneric | PatOp::TypePrefixed, ats)
+                if let [.., last] = &ats[..] =>
+            {
+                last.value().inner()
+            }
+            _ => self,
+        }
+    }
+
+    /// Gets the "generics" pattern for a [PostfixGeneric], [PrefixGeneric], or [TypePrefixed] [Pat]
+    ///
+    /// [TypePrefixed]: PatOp::TypePrefixed
+    /// [PrefixGeneric]: PatOp::PrefixGeneric
+    /// [PostfixGeneric]: PatOp::PostfixGeneric
+    pub fn generics(&self) -> Option<&Self> {
+        Some(match self {
+            Pat::Op(PatOp::PrefixGeneric, ats) if let [first, ..] = &ats[..] => first.value(),
+            Pat::Op(PatOp::PostfixGeneric, ats) if let [.., last] = &ats[..] => last.value(),
+            Pat::Op(PatOp::TypePrefixed, ats) if let [.., last] = &ats[..] => {
+                last.value().generics()?
+            }
+            _ => None?,
+        })
+    }
+
     /// Returns the single, unambiguous name bound by this pattern, if there is one.
     ///
     /// Else, returns [None].
@@ -443,7 +497,7 @@ impl<A: AstTypes> Pat<A> {
                 | PatOp::Typed
                 | PatOp::Pub
                 | PatOp::Mut
-                | PatOp::Generic
+                | PatOp::PostfixGeneric
                 | PatOp::Guard,
                 pats,
             ) if let [At(pat, _), ..] = &pats[..] => pat.name(),

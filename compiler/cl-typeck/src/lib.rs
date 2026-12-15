@@ -25,14 +25,13 @@
 //! # Order of operations:
 //! For order-of-operations information, see the [stage] module.
 #![warn(clippy::all)]
+#![feature(vec_into_chunks)]
 
 pub(crate) mod format_utils;
 
 pub mod consteval;
 
 pub mod table;
-
-pub mod handle;
 
 pub mod entry;
 
@@ -68,3 +67,5 @@ pub mod stage {
     // TODO: Use the type information stored in the [table]
     pub mod infer;
 }
+
+pub mod analys;

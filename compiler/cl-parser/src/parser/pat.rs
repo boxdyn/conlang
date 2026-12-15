@@ -5,13 +5,14 @@ use cl_ast::{
     types::{Literal, Path},
     *,
 };
-use cl_token::{TKind, Token};
+use cl_lexer::token::{TKind, Token};
 
 /// Precedence levels of value and type pattern expressions.
 ///
 /// Lower (toward [Prec::Min]) precedence levels can contain
 /// all higher (toward [Prec::Max]) precedence levels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Prec {
     /// The lowest precedence
     #[default]
@@ -30,28 +31,20 @@ pub enum Prec {
     Max,
 }
 
-macro_rules! intify {
-    ($enum:ident($value:path) = $min:ident, $max: ident, $($variant:ident),*$(,)?) => {
-        #[expect(non_upper_case_globals)] {
-        const $min: u32 = $enum::$min as _;
-        const $max: u32 = $enum::$max as _;
-        $(const $variant: u32 = $enum::$variant as _;)*
-        match $value {
-            ..=$min => $enum::$min,
-            $($variant => $enum::$variant,)*
-            $max.. => $enum::$max,
-        }
-    }};
-}
-
 impl Prec {
-    pub const fn from_int(value: u32) -> Self {
-        intify! {Prec(value) = Min, Max, Alt, Tuple, Typed, Fn, Range}
+    pub const fn from_int(value: u8) -> Self {
+        const MIN: u8 = Prec::Min as _;
+        const MAX: u8 = Prec::Max as _;
+        match value {
+            // SAFETY: Prec is a C-like enum with contiguous values from MIN to MAX
+            MIN..MAX => unsafe { std::mem::transmute::<u8, Self>(value) },
+            MAX.. => Self::Max,
+        }
     }
 
     /// Returns the level of precedence higher than this one
     pub const fn next(self) -> Self {
-        Self::from_int(self as u32 + 1)
+        Self::from_int(self as u8 + 1)
     }
 }
 
@@ -67,6 +60,7 @@ pub enum Prefix {
     Id,
     Array,
     Constant,
+    Parens,
     Op(PatOp),
     Split(PatOp),
 }
@@ -99,8 +93,9 @@ fn from_prefix(token: &Token) -> PResult<(Prefix, Prec)> {
         TKind::DotDot => (Prefix::Op(PatOp::Rest), Prec::Max),
         TKind::DotDotEq => (Prefix::Op(PatOp::RangeIn), Prec::Max),
         TKind::LCurly => (Prefix::Op(PatOp::Record), Prec::Typed),
-        TKind::LParen => (Prefix::Op(PatOp::Tuple), Prec::Fn),
+        TKind::LParen => (Prefix::Parens, Prec::Fn),
         TKind::LBrack => (Prefix::Array, Prec::Max),
+        TKind::Lt | TKind::LtLt => (Prefix::Op(PatOp::PrefixGeneric), Prec::Fn),
         kind => Err(ParseError::NotPrefix(kind, token.span))?,
     })
 }
@@ -116,10 +111,11 @@ fn from_infix(token: &Token) -> Option<(PatOp, Prec)> {
         TKind::DotDot => (PatOp::RangeEx, Prec::Range),
         TKind::DotDotEq => (PatOp::RangeIn, Prec::Range),
         TKind::If => (PatOp::Guard, Prec::Typed),
+        TKind::For => (PatOp::TraitFor, Prec::Fn),
         TKind::LCurly => (PatOp::TypePrefixed, Prec::Typed),
         TKind::LBrack => (PatOp::TypePrefixed, Prec::Fn),
         TKind::LParen => (PatOp::TypePrefixed, Prec::Fn),
-        TKind::Lt => (PatOp::Generic, Prec::Fn),
+        TKind::Lt | TKind::LtLt => (PatOp::PostfixGeneric, Prec::Fn),
         _ => None?,
     })
 }
@@ -146,7 +142,13 @@ impl<'t> Parse<'t> for Pat {
                     _ => Pat::Value(Box::new(At(Expr::Id(path), span))),
                 }
             }
-            Prefix::Op(op @ (PatOp::Record | PatOp::Tuple)) => Pat::Op(
+            Prefix::Parens => match p.consume().opt(Prec::Min, kind.flip())? {
+                // TODO: this sometimes strips parens where parens are necessary.
+                Some(At(pat @ Pat::Op(PatOp::Alt | PatOp::Tuple | PatOp::Guard, _), _)) => pat,
+                Some(At(other, span)) => Pat::Op(PatOp::Tuple, vec![other.at(span)]),
+                None => Pat::Op(PatOp::Tuple, vec![]),
+            },
+            Prefix::Op(op @ PatOp::Record) => Pat::Op(
                 op,
                 p.consume()
                     .list(vec![], Prec::Tuple.next(), TKind::Comma, kind.flip())?,
@@ -177,12 +179,17 @@ impl<'t> Parse<'t> for Pat {
                         p.consume()
                             .expect(TKind::LBrack)?
                             .opt(ExPrec::MIN, TKind::RBrack)?
-                            .unwrap_or_else(|| Expr::Op(Op::Tuple, vec![]).at(span)),
+                            .unwrap_or_else(|| Expr::Omitted.at(span)),
                     ))
                     .at(span),
                     p.parse(prec)?,
                 ],
             ),
+            Prefix::Op(op @ PatOp::PrefixGeneric) => {
+                let prefix = p.split_consume().parse(Prec::Tuple)?;
+                let suffix = p.split_expect(TKind::Gt)?.parse(prec)?;
+                Pat::Op(op, vec![prefix, suffix])
+            }
             Prefix::Op(op) => Pat::Op(op, vec![p.consume().parse(prec)?]),
             Prefix::Split(op) => {
                 p.split()?;
@@ -211,25 +218,28 @@ impl<'t> Parse<'t> for Pat {
                     let cond = Pat::Value(Box::new(At(cond, cspan))).at(cspan);
                     Pat::Op(op, vec![head.at(span), cond])
                 }
-                PatOp::Generic => Pat::Op(
-                    PatOp::Generic,
-                    p.consume().list(
-                        vec![head.at(span)],
-                        Prec::Typed,
-                        TKind::Comma,
-                        kind.flip(),
-                    )?,
-                ),
+                PatOp::PostfixGeneric => {
+                    let ty = p.split_consume().parse(Prec::Tuple)?;
+                    p.split_expect(TKind::Gt)?;
+                    Pat::Op(op, vec![head.at(span), ty])
+                }
                 PatOp::TypePrefixed => match prefix_level(&head, level, tok) {
                     Some(_prec) => add_typeprefix(p, head.at(span), prec)?,
                     _ => break,
                 },
-                PatOp::Tuple => Pat::Op(
-                    op,
-                    p.consume()
-                        .list_bare(vec![head.at(span)], prec.next(), kind)?,
-                ),
-                PatOp::Fn => Pat::Op(op, vec![head.at(span), p.consume().parse(prec)?]),
+                PatOp::Tuple => {
+                    let mut elems = vec![head.at(span)];
+                    while p.next_if(kind)?.is_ok() {
+                        match p.peek()?.kind {
+                            TKind::RParen | TKind::RBrack | TKind::RCurly | TKind::Bar => break,
+                            _ => elems.push(p.parse(prec.next()).no_eof()?),
+                        }
+                    }
+                    Pat::Op(PatOp::Tuple, elems)
+                }
+                PatOp::Fn | PatOp::TraitFor => {
+                    Pat::Op(op, vec![head.at(span), p.consume().parse(prec)?])
+                }
                 _ => Pat::Op(op, vec![head.at(span), p.consume().parse(prec.next())?]),
             }
         }
@@ -240,17 +250,22 @@ impl<'t> Parse<'t> for Pat {
 fn prefix_level(pat: &Pat, level: Prec, tok: &Token) -> Option<Prec> {
     let (_, prec) = from_prefix(tok).ok()?;
     match pat {
-        Pat::Name(_) | Pat::Value(_) | Pat::Op(PatOp::Generic, _) if level <= prec => Some(prec),
+        Pat::Name(_) | Pat::Value(_) | Pat::Op(PatOp::PostfixGeneric, _) if level <= prec => {
+            Some(prec)
+        }
         _ => None,
     }
 }
 
 fn add_typeprefix(p: &mut Parser<'_>, name: At<Pat>, level: Prec) -> PResult<Pat> {
     let At(name, span) = name;
-    Ok(Pat::Op(
-        PatOp::TypePrefixed,
-        vec![name.at(span.merge(p.span())), p.parse(level)?],
-    ))
+    let span = span.merge(p.span());
+    let At(body, body_span): At<At<Pat>> = p.parse(level)?;
+    let body = match body.value().inner() {
+        Pat::Op(PatOp::Tuple | PatOp::Record | PatOp::Fn, _) => body,
+        _ => Pat::Op(PatOp::Tuple, vec![body]).at(body_span),
+    };
+    Ok(Pat::Op(PatOp::TypePrefixed, vec![name.at(span), body]))
 }
 
 fn parse_array_pat(p: &mut Parser<'_>) -> PResult<Pat> {
@@ -260,7 +275,7 @@ fn parse_array_pat(p: &mut Parser<'_>) -> PResult<Pat> {
     }
 
     let item = p.parse(Prec::Tuple)?;
-    let repeat = p.opt_if(Prec::Tuple, TKind::Semi)?;
+    let repeat = p.opt_if(TKind::Semi, Prec::Tuple)?;
     p.expect(TKind::RBrack)?;
 
     Ok(match (repeat, item) {

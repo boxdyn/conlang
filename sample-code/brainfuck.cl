@@ -34,7 +34,7 @@ enum Brainfuck {
     Jnz(usize),
 }
 
-fn compile(program: str) {
+fn compile(program: str) -> [Brainfuck] {
     let stack, fucks = [], [];
     for c in program fucks.join(match c {
         '>' => Brainfuck::Right(1);
@@ -48,7 +48,7 @@ fn compile(program: str) {
             Brainfuck::Jz(-1 as usize)
         }
         ']' => {
-            let begin = stack.pop();
+            let Some(begin) = stack.pop() else continue;
             fucks[begin] = Brainfuck::Jz(fucks.len());
             Brainfuck::Jnz(begin)
         }
@@ -76,10 +76,7 @@ fn run(fucks: &[Brainfuck], ..input: [char]) {
     let tape = [0; 0x1000000];
     let head = tape.len() / 2;
     let pc = -1;
-    let input = match input {
-        [..chars] => chars;
-        string => string.chars();
-    };
+    let input = input.into_iter().Array::collect();
 
     while (pc += 1; pc < fucks.len()) match fucks[pc] {
         Brainfuck::Right(n) => head += n;
@@ -87,9 +84,9 @@ fn run(fucks: &[Brainfuck], ..input: [char]) {
         Brainfuck::Inc(n) => tape[head] = (tape[head] + n) as u8;
         Brainfuck::Dec(n) => tape[head] = (tape[head] - n) as u8;
         Brainfuck::Out(n) => for _ in 0..n putchar(tape[head] as char);
-        Brainfuck::In => match input {
-            [] => tape[head] = 0;
-            [first, ..rest] => (tape[head] = first as u8; input = rest);
+        Brainfuck::In => tape[head] = loop match input {
+            [] => (input = get_line("  , ").to_char_array(); input.push('\0'));
+            [first, ..rest] => (input = rest; break first as u8);
         }
         Brainfuck::Jz(goto) => if tape[head] == 0 { pc = goto }
         Brainfuck::Jnz(goto) => if tape[head] != 0 { pc = goto }

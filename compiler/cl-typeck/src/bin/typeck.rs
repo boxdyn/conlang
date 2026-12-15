@@ -1,4 +1,5 @@
 use cl_typeck::{
+    analys::{Scoper, Scopes},
     entry::Entry,
     stage::{
         infer::{engine::InferenceEngine, error::InferenceError, inference::Inference},
@@ -8,9 +9,7 @@ use cl_typeck::{
     type_expression::TypeExpression,
 };
 
-use cl_ast::{
-    At, Expr, desugar::{type_bubbler::Bubbler, while_else::WhileElseDesugar}, fold::Fold, types::Path, visit::Visit,
-};
+use cl_ast::{At, Expr, fold::Fold, types::Path, visit::Visit};
 use cl_lexer::Lexer;
 use cl_parser::{Parser, inliner::ModuleInliner};
 use cl_structures::intern::{leaky_interner::LeakyInterner, string_interner::StringInterner};
@@ -121,8 +120,11 @@ fn enter_code(prj: &mut Table) -> Result<(), RlError> {
 
 fn live_desugar() -> Result<(), RlError> {
     read_and(C_RESV, "se> ", "? > ", |line| {
-        let code = Parser::new(Lexer::new("".into(), line)).parse::<At<Expr>>(0)?;
-        println!("Raw, as parsed:\n{C_LISTING}{code}\x1b[0m");
+        // use cl_ast::desugar::{type_bubbler::Bubbler, while_else::WhileElseDesugar};
+
+        let At(code, span) = Parser::new(Lexer::new("".into(), line)).parse::<At<Expr>>(0)?;
+        let code = inline_modules(code, "").at(span);
+        // println!("Raw, as parsed:\n{C_LISTING}{code}\x1b[0m");
 
         // let code = ConstantFolder.fold_stmt(code);
         // println!("ConstantFolder\n{C_LISTING}{code}\x1b[0m");
@@ -130,11 +132,17 @@ fn live_desugar() -> Result<(), RlError> {
         // let code = SquashGroups.fold_stmt(code);
         // println!("SquashGroups\n{C_LISTING}{code}\x1b[0m");
 
-        let code = WhileElseDesugar.fold_at_expr(code).unwrap();
-        println!("WhileElseDesugar\n{C_LISTING}{code}\x1b[0m");
+        let mut scopes = Scopes::new();
+        let code = Scoper::new(&mut scopes).fold(code).unwrap();
+        println!("Scoper\n{C_LISTING}{code:#?}\x1b[0m");
 
-        let code = Bubbler(false).fold_at_expr(code).unwrap();
-        println!("Bubbler\n{C_LISTING}{code}\x1b[0m");
+        println!("Scopes:\n{code}\n{scopes}");
+
+        // let code = WhileElseDesugar.fold_at_expr(code).unwrap();
+        // println!("WhileElseDesugar\n{C_LISTING}{code}\x1b[0m");
+
+        // let code = Bubbler(false).fold_at_expr(code).unwrap();
+        // println!("Bubbler\n{C_LISTING}{code}\x1b[0m");
 
         // let code = NormalizePaths::new().fold_stmt(code);
         // println!("NormalizePaths\n{C_LISTING}{code}\x1b[0m");
@@ -171,6 +179,7 @@ fn infer_expression(prj: &mut Table) -> Result<(), RlError> {
         }
         let mut p = Parser::new(Lexer::new("".into(), line));
         let e: Expr = p.parse(0)?;
+        let e = inline_modules(e, "");
         let mut inf = InferenceEngine::new(prj, prj.root());
         let ty = match interned(e).infer(&mut inf) {
             Ok(ty) => ty,
@@ -195,7 +204,7 @@ fn infer_expression(prj: &mut Table) -> Result<(), RlError> {
 fn get_by_id(prj: &mut Table) -> Result<(), RlError> {
     use cl_parser::Parse;
     use cl_structures::index_map::MapIndex;
-    use cl_typeck::handle::Handle;
+    use cl_typeck::table::Scope;
     read_and(C_BYID, "id> ", "? > ", |line| {
         if line.trim().is_empty() {
             return Ok(Response::Break);
@@ -209,7 +218,7 @@ fn get_by_id(prj: &mut Table) -> Result<(), RlError> {
             .parse::<cl_ast::types::Path>(())
             .unwrap_or_else(|_| Path::from(""));
 
-        let handle = Handle::from_usize(def_id).to_entry(prj);
+        let handle = Scope::from_usize(def_id).to_entry(prj);
 
         print!("  > {{{C_LISTING}{handle}\x1b[0m}}");
         if !path.parts.is_empty() {
@@ -245,12 +254,28 @@ fn resolve_all(table: &mut Table) -> Result<(), Box<dyn Error>> {
 
 fn infer_all(table: &mut Table) -> Result<(), Box<dyn Error>> {
     let mut ie = InferenceEngine::new(table, table.root());
-    let mut results = vec![];
     EXPR_INTERNER
         .get_or_init(Default::default)
         .foreach(|expr| match ie.infer(expr) {
             Ok(v) => println!("{expr}: {}", ie.entry(v)),
-            Err(e) => results.push(e),
+            Err(e) => match e {
+                InferenceError::AnnotationEval(error) => println!("{expr}: eval {error}"),
+                InferenceError::FieldCount(t, a, b) => {
+                    println!("{expr}: miscount {} {a} != {b}", ie.entry(t))
+                }
+                InferenceError::Mismatch(t1, t2) => {
+                    println!("{expr}: {} != {}", ie.entry(t1), ie.entry(t2))
+                }
+                InferenceError::Recursive(t1, t2) => {
+                    println!(
+                        "{expr}: recursive type {} in {}",
+                        ie.entry(t1),
+                        ie.entry(t2),
+                    )
+                }
+                InferenceError::NoBreak => println!("Break outside of breakset!"),
+                InferenceError::NoReturn => println!("Return outside of returnset!"),
+            },
         });
 
     println!("...Inferred!");
